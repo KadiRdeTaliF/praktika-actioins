@@ -1,0 +1,110 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COMPOSE_PROJECT_NAME: practice
+
+jobs:
+  deploy-and-test:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Make sure docker-compose command exists
+        run: |
+          if ! command -v docker-compose >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            printf '#!/bin/sh\nexec docker compose "$@"\n' > "$RUNNER_TEMP/bin/docker-compose"
+            chmod +x "$RUNNER_TEMP/bin/docker-compose"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Create .env file from secrets
+        env:
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          APP_PORT: ${{ secrets.APP_PORT }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          umask 077
+          : > .env
+          for key in DB_NAME DB_USER DB_PASSWORD APP_PORT APP_SECRET API_KEY; do
+            if [ -z "${!key}" ]; then echo "Secret $key is empty"; exit 1; fi
+            printf "%s='%s'\n" "$key" "${!key}" >> .env
+          done
+          # адрес БД внутри сети Compose - это имя сервиса, а не localhost
+          printf 'DB_HOST=db\nDB_PORT=5432\n' >> .env
+          mkdir -p logs test-results
+          sed 's/=.*/=***/' .env > logs/env.masked.txt
+          cat logs/env.masked.txt
+
+      - name: Deploy with Docker Compose
+        run: |
+          docker-compose down -v --remove-orphans
+          docker-compose build
+          docker-compose up -d
+
+      - name: Verify containers are running
+        run: |
+          for i in $(seq 1 30); do
+            id=$(docker-compose ps -q app)
+            state=$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || echo none)
+            [ "$state" = healthy ] && break
+            sleep 2
+          done
+          docker-compose ps
+          for service in db app; do
+            id=$(docker-compose ps -q "$service")
+            test "$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' "$id")" = "running healthy"
+          done
+
+      - name: Run application tests
+        id: tests
+        env:
+          APP_PORT: ${{ secrets.APP_PORT }}
+        run: bash scripts/test.sh 2>&1 | tee test-results/test-output.txt
+        shell: bash
+
+      - name: Collect logs and report
+        if: always()
+        run: |
+          mkdir -p logs test-results
+          docker-compose logs --no-color > logs/deployment-logs.txt 2>&1 || true
+          docker-compose ps > logs/compose-ps.txt 2>&1 || true
+          docker ps -a > logs/docker-ps.txt 2>&1 || true
+          docker images > logs/docker-images.txt 2>&1 || true
+          {
+            echo "# Deployment Test Report"
+            echo "- Date: $(date)"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Runner: $RUNNER_NAME"
+            echo "- Tests: ${{ steps.tests.outcome }}"
+            echo
+            echo "## Test output"
+            cat test-results/test-output.txt 2>/dev/null || echo "tests did not run"
+          } > test-results/test-report.md
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            logs/
+            test-results/
+          retention-days: 30
+
+      - name: Remove .env from runner
+        if: always()
+        run: rm -f .env
